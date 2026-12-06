@@ -1,15 +1,16 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
-  useRef,
   useState,
-  type ReactNode,
 } from 'react'
 import { useNavigate } from 'react-router'
+import { useTabParam } from '../lib/useTabParam'
+import { b64DecodeLatin1 as b64Decode } from '../lib/bytes'
+import ModalShell from '../components/ui/ModalShell'
+import Button from '../components/ui/Button'
 import {
-  ChevronDown,
-  ChevronUp,
   Eye,
   EyeOff,
   Radio,
@@ -18,7 +19,6 @@ import {
   Trash2,
   WrapText,
 } from 'lucide-react'
-import CodeMirror from '@uiw/react-codemirror'
 import {
   Decoration,
   EditorView,
@@ -27,7 +27,6 @@ import {
   type ViewUpdate,
 } from '@codemirror/view'
 import type { Range } from '@codemirror/state'
-import { oneDark } from '@codemirror/theme-one-dark'
 import { api, type ActiveScanRun, type ActiveScanRule, type SignatureCatalogItem } from '../lib/api'
 import { useActiveScanStore } from '../stores/activeScanStore'
 import { ResponseRender, usePrettyJson } from '../components/ResponseRender'
@@ -36,7 +35,10 @@ import TabButton from '../components/TabButton'
 import { useLenses } from '../lib/lenses'
 import { rawToCurl } from '../lib/httpTransform'
 import { copyText } from '../lib/clipboard'
-import { useResizable } from '../lib/useResizable'
+import SplitPane from '../components/ui/SplitPane'
+import RawView from '../components/ui/RawView'
+import DataTable, { type Column } from '../components/ui/DataTable'
+import { methodBadge } from '../lib/httpBadges'
 import ContextMenu, { type MenuItem } from '../components/ContextMenu'
 import ConfirmModal from '../components/ConfirmModal'
 import DetectRuleModal from '../components/DetectRuleModal'
@@ -64,16 +66,6 @@ import {
   type Severity,
 } from '../lib/severity'
 
-// b64Decode mirrors the helper in History and Fuzz. atob yields one JS character
-// per byte, so the decoded string is byte-indexed.
-function b64Decode(b64: string): string {
-  try {
-    return atob(b64)
-  } catch {
-    return ''
-  }
-}
-
 // byteOffsetToPos converts a byte offset in the raw message into a CodeMirror
 // document position. The two differ: atob gives one character per byte, but
 // EditorState.create splits the doc on /\r\n?|\n/ and rejoins with "\n"
@@ -88,18 +80,6 @@ function byteOffsetToPos(raw: string, byteOff: number): number {
   return byteOff - crlf
 }
 
-function methodBadge(method: string): ReactNode {
-  const colors: Record<string, string> = {
-    GET: 'text-semantic-info',
-    POST: 'text-semantic-success',
-    PUT: 'text-semantic-warning',
-    DELETE: 'text-semantic-error',
-    PATCH: 'text-semantic-special',
-  }
-  return (
-    <span className={`font-bold ${colors[method] ?? 'text-content-secondary'}`}>{method}</span>
-  )
-}
 
 // shortPath renders just the path and query of a URL, keeping the table readable.
 function shortPath(url: string): string {
@@ -216,7 +196,7 @@ function evidenceHighlightPlugin(
 }
 
 export default function Detect() {
-  const [tab, setTab] = useState<'findings' | 'passive-rules' | 'active-rules' | 'scans'>('findings')
+  const [tab, setTab] = useTabParam('tab', ['findings', 'passive-rules', 'active-rules', 'scans'] as const, 'findings')
   const scanRunning = useActiveScanStore((s) => s.runs.some((r) => r.status === 'running'))
 
   return (
@@ -303,35 +283,26 @@ function FindingsView() {
     removeFinding,
   } = useDetectStore()
 
-  const vSplit = useResizable('vertical', 0.5)
-  const hSplit = useResizable('horizontal', 0.4)
-
   const [rowMenu, setRowMenu] = useState<{ x: number; y: number; finding: Finding } | null>(null)
   const [detailMenu, setDetailMenu] = useState<{ x: number; y: number } | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
   const [detailRaw, setDetailRaw] = useState<RequestDetail | null>(null)
-  // 'response' | 'request' | 'rendered' | a lens automation id.
-  const [detailTab, setDetailTab] = useState('response')
-  // Both halves: a lens tab renders whichever part it declares, so the panel's own
-  // request/response toggle does not have to agree with it.
+  // The request and response panes are shown side by side, each owning its own view: the
+  // request pane is Raw or a request lens; the response pane is Raw, Rendered, or a response
+  // lens. A finding's evidence is then highlighted in whichever pane holds it with no toggle.
+  // ('raw' is the sentinel; any other value is a lens id, falling back to Raw if it no longer
+  // resolves for the current finding.)
   const reqLenses = useLenses('request')
   const respLenses = useLenses('response')
-  const detailLenses = useMemo(
-    () => [...respLenses, ...reqLenses.filter((l) => !respLenses.some((r) => r.id === l.id))],
-    [respLenses, reqLenses]
-  )
-  const activeDetailTab = detailLenses.some((l) => l.id === detailTab)
-    ? detailTab
-    : (['response', 'request', 'rendered'] as string[]).includes(detailTab)
-      ? detailTab
-      : 'response'
-  const activeLens = detailLenses.find((l) => l.id === activeDetailTab) ?? null
+  const [reqTab, setReqTab] = useState('raw')
+  const [respTab, setRespTab] = useState('raw')
+  const activeReqLens = reqLenses.find((l) => l.id === reqTab) ?? null
+  const activeRespLens = respLenses.find((l) => l.id === respTab) ?? null
   const [wrap, setWrap] = useState(true)
   // Reveal is per-finding and per-visit; it resets whenever the selection
   // changes.
   const [revealed, setRevealed] = useState(false)
   const [noteDraft, setNoteDraft] = useState('')
-  const tableRef = useRef<HTMLDivElement>(null)
   const [prettyJson] = usePrettyJson()
 
   // Load the overall state once, so the header is populated before any finding
@@ -406,45 +377,8 @@ function FindingsView() {
     }
   }, [selected, setSelectedDetail])
 
-  // Keyboard row navigation, with an input guard so typing in a filter box does
-  // not move the selection.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
-      const tag = (e.target as HTMLElement | null)?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
-      if (items.length === 0) return
-      e.preventDefault()
-      const idx = selected ? items.findIndex((f) => f.id === selected.id) : -1
-      const next = e.key === 'ArrowDown' ? Math.min(items.length - 1, idx + 1) : Math.max(0, idx - 1)
-      setSelected(items[next])
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [items, selected, setSelected])
-
-  useEffect(() => {
-    if (!selected || !tableRef.current) return
-    const row = tableRef.current.querySelector(`[data-fid="${selected.id}"]`)
-    row?.scrollIntoView({ block: 'nearest' })
-  }, [selected])
-
-  const sortIndicator = (col: FindingSortColumn) =>
-    sortColumn !== col ? null : sortDir === 'asc' ? (
-      <ChevronUp size={11} className="inline ml-0.5 align-[-1px]" />
-    ) : (
-      <ChevronDown size={11} className="inline ml-0.5 align-[-1px]" />
-    )
-
-  const th = (col: FindingSortColumn, label: string, cls = '') => (
-    <th
-      className={`px-2 py-1 text-left cursor-pointer select-none hover:text-content-primary ${cls}`}
-      onClick={() => setSort(col)}
-    >
-      {label}
-      {sortIndicator(col)}
-    </th>
-  )
+  // Keyboard row navigation, the selected-row scroll, sort indicators and header rendering
+  // are owned by DataTable now; see the columns and the <DataTable> below.
 
   async function startScan() {
     try {
@@ -609,40 +543,85 @@ function FindingsView() {
   const canReveal = Boolean(selected?.rawEvidence && selected.rawEvidence !== selected.evidence)
   const shownEvidence = revealed && selected?.rawEvidence ? selected.rawEvidence : selected?.evidence
 
-  const rawForPane = (() => {
-    if (!detailRaw) return ''
-    if (detailTab === 'request') return b64Decode(detailRaw.reqRaw)
-    return b64Decode(detailRaw.respRaw)
-  })()
+  const reqDecoded = detailRaw ? b64Decode(detailRaw.reqRaw) : ''
+  const respDecoded = detailRaw ? b64Decode(detailRaw.respRaw) : ''
 
-  // Only apply the offset highlight when the pane matches the part the offset
-  // indexes into. The offset is an absolute byte offset into the raw document
-  // (the backend translates body-relative positions before storing them), and -1
-  // means no faithful mapping exists: a decompressed body, or a URL match.
-  const highlightExtensions = useMemo(() => {
-    if (!selected) return []
-    const partMatches =
-      (detailTab === 'response' && (selected.evidencePart ?? 'response') === 'response') ||
-      (detailTab === 'request' && selected.evidencePart === 'request')
-    const offset = partMatches ? selected.evidenceOffset : -1
-    // The stored length, not evidence.length: a redaction mask is a different
-    // size from the value it hides.
-    const length = selected.evidenceLength
-    // The text-search fallback needs the real value; the mask would never match.
+  // Evidence highlight, computed per pane so each raw view highlights independently. The
+  // offset is an absolute byte offset into the raw document (the backend translates
+  // body-relative positions before storing them); it is applied only to the pane that holds
+  // the evidence part, and -1 (a decompressed body, or a URL match) falls back to a text
+  // search for the real value — never the redaction mask, which is a different size from the
+  // value it hides. An analyzer's evidence is a description, not a slice of the document, so
+  // its offset is not checked against the bytes (verify = target !== 'message').
+  const reqHighlight = useMemo(() => {
+    if (!selected || !detailRaw) return []
+    const offset = selected.evidencePart === 'request' ? selected.evidenceOffset : -1
     const needle = selected.rawEvidence || selected.evidence
-    // An analyzer's evidence is a description, not a slice of the document, so
-    // the offset cannot be checked against it.
     const verify = selected.target !== 'message'
-    return [evidenceHighlightPlugin(rawForPane, needle, offset, length, verify)]
-  }, [selected, detailTab, rawForPane])
+    return [evidenceHighlightPlugin(reqDecoded, needle, offset, selected.evidenceLength, verify)]
+  }, [selected, reqDecoded, detailRaw])
+  const respHighlight = useMemo(() => {
+    if (!selected || !detailRaw) return []
+    const offset = (selected.evidencePart ?? 'response') === 'response' ? selected.evidenceOffset : -1
+    const needle = selected.rawEvidence || selected.evidence
+    const verify = selected.target !== 'message'
+    return [evidenceHighlightPlugin(respDecoded, needle, offset, selected.evidenceLength, verify)]
+  }, [selected, respDecoded, detailRaw])
+
+  // Findings table columns for the shared DataTable. Keys match FindingSortColumn so a header
+  // click round-trips through setSort; cells keep the original badges, the false-positive
+  // strike-through and the method mark.
+  const columns: Column<Finding>[] = [
+    { key: 'severity', header: 'Sev', width: 'w-16', sortable: true, cell: (f) => severityBadge(f.severity) },
+    {
+      key: 'rule',
+      header: 'Rule',
+      sortable: true,
+      cellClassName: 'truncate max-w-xs',
+      cell: (f) => (
+        <span className={f.falsePositive ? 'text-content-muted line-through' : 'text-content-secondary'}>
+          {f.ruleName}
+          {f.detail ? <span className="text-content-muted"> · {f.detail}</span> : null}
+        </span>
+      ),
+    },
+    { key: 'category', header: 'Category', width: 'w-24', sortable: true, cell: (f) => categoryPill(f.category) },
+    { key: 'host', header: 'Host', width: 'w-40', sortable: true, cellClassName: 'truncate text-content-secondary', cell: (f) => f.host },
+    {
+      key: 'url',
+      header: 'URL',
+      sortable: true,
+      cellClassName: 'truncate max-w-xs text-content-secondary',
+      cell: (f) => (
+        <>
+          {f.method ? <>{methodBadge(f.method)} </> : null}
+          {shortPath(f.url)}
+        </>
+      ),
+    },
+    { key: 'evidence', header: 'Evidence', cellClassName: 'truncate max-w-[14rem] font-mono text-content-muted', cell: (f) => f.evidence },
+    { key: 'confidence', header: 'Conf', width: 'w-14', cellClassName: 'text-content-muted', cell: (f) => f.confidence },
+    { key: 'count', header: '#', width: 'w-12', align: 'right', sortable: true, cellClassName: 'text-content-muted', cell: (f) => f.count },
+    { key: 'lastSeen', header: 'Last', width: 'w-20', sortable: true, cellClassName: 'text-content-muted', cell: (f) => formatTime(f.lastSeen) },
+  ]
+
+  const findingsEmpty = (
+    <div className="px-2 py-8 text-center text-content-muted text-xs">
+      {total === 0 && summary.total === 0
+        ? 'No findings yet - browse through the proxy, or run a rescan over captured history.'
+        : 'No findings match the current filters.'}
+    </div>
+  )
 
   return (
-    <div className="flex flex-col flex-1 min-h-0" ref={vSplit.containerRef}>
-      {/* Top pane: filters, counts, table */}
-      <div
-        className="flex flex-col min-h-0 overflow-hidden"
-        style={{ flex: vSplit.fraction }}
-      >
+    <div className="flex flex-col flex-1 min-h-0">
+      <SplitPane
+        direction="vertical"
+        className="flex-1"
+        persistId="detect-main"
+        defaultFraction={0.5}
+        first={
+          <>
         {/* Filter bar */}
         <div className="border-b border-border bg-surface-card shrink-0">
           <div className="px-2 pt-1.5 text-[10px] uppercase tracking-wide text-content-muted">
@@ -744,28 +723,19 @@ function FindingsView() {
             </Tooltip>
             <div className="ml-auto flex items-center gap-2">
               {scan.running ? (
-                <button
-                  onClick={() => void stopScan()}
-                  className="text-xs px-4 py-1.5 rounded-sm bg-semantic-error-bg hover:bg-semantic-error-hover text-content-primary font-semibold"
-                >
+                <Button variant="destructive" onClick={() => void stopScan()}>
                   Stop scan
-                </button>
+                </Button>
               ) : (
                 <Tooltip content="Re-run all enabled rules over captured history">
-                  <button
-                    onClick={() => void startScan()}
-                    className="text-xs px-4 py-1.5 rounded-sm bg-accent-tertiary hover:bg-accent-tertiary-hover text-black font-semibold disabled:opacity-50"
-                  >
+                  <Button variant="forward" onClick={() => void startScan()}>
                     Rescan
-                  </button>
+                  </Button>
                 </Tooltip>
               )}
-              <button
-                onClick={() => setConfirmClear(true)}
-                className="text-xs px-3 py-1 rounded-sm bg-semantic-error-bg hover:bg-semantic-error-hover text-content-primary font-semibold shrink-0"
-              >
+              <Button variant="destructive" size="sm" className="shrink-0" onClick={() => setConfirmClear(true)}>
                 Clear
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -854,95 +824,42 @@ function FindingsView() {
         </div>
 
         {/* Table */}
-        <div className="flex-1 overflow-auto min-h-0" ref={tableRef}>
-          {loading && <div className="text-content-muted text-sm p-4">Loading...</div>}
-          <table className="w-full text-xs">
-            <thead className="sticky top-0 bg-surface-card text-content-muted uppercase">
-              <tr>
-                {th('severity', 'Sev', 'w-16')}
-                {th('rule', 'Rule')}
-                {th('category', 'Category', 'w-24')}
-                {th('host', 'Host', 'w-40')}
-                {th('url', 'URL')}
-                <th className="px-2 py-1 text-left">Evidence</th>
-                <th className="px-2 py-1 text-left w-14">Conf</th>
-                {th('count', '#', 'w-12 text-right')}
-                {th('lastSeen', 'Last', 'w-20')}
-              </tr>
-            </thead>
-            <tbody>
-              {items.length === 0 && !loading && (
-                <tr>
-                  <td colSpan={9} className="px-2 py-8 text-center text-content-muted text-xs">
-                    {total === 0 && summary.total === 0
-                      ? 'No findings yet - browse through the proxy, or run a rescan over captured history.'
-                      : 'No findings match the current filters.'}
-                  </td>
-                </tr>
-              )}
-              {items.map((f) => (
-                <tr
-                  key={f.id}
-                  data-fid={f.id}
-                  className={`border-b border-border-subtle cursor-pointer hover:bg-surface-hover ${
-                    selected?.id === f.id ? 'bg-surface-hover' : ''
-                  }`}
-                  onClick={() => setSelected(f)}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    setDetailMenu(null)
-                    setRowMenu({ x: e.clientX, y: e.clientY, finding: f })
-                  }}
-                >
-                  <td className="px-2 py-1">{severityBadge(f.severity)}</td>
-                  <td
-                    className={`px-2 py-1 truncate max-w-xs ${
-                      f.falsePositive
-                        ? 'text-content-muted line-through'
-                        : 'text-content-secondary'
-                    }`}
-                  >
-                    {f.ruleName}
-                    {f.detail ? <span className="text-content-muted"> · {f.detail}</span> : null}
-                  </td>
-                  <td className="px-2 py-1">{categoryPill(f.category)}</td>
-                  <td className="px-2 py-1 truncate text-content-secondary">{f.host}</td>
-                  <td className="px-2 py-1 truncate max-w-xs text-content-secondary">
-                    {f.method ? <>{methodBadge(f.method)} </> : null}
-                    {shortPath(f.url)}
-                  </td>
-                  <td className="px-2 py-1 truncate max-w-[14rem] font-mono text-content-muted">
-                    {f.evidence}
-                  </td>
-                  <td className="px-2 py-1 text-content-muted">{f.confidence}</td>
-                  <td className="px-2 py-1 text-right text-content-muted">{f.count}</td>
-                  <td className="px-2 py-1 text-content-muted">{formatTime(f.lastSeen)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div className="drag-handle-v" {...vSplit.handleProps} />
-
-      {/* Bottom pane: detail + evidence in context */}
-      <div
-        className="flex min-h-0 overflow-hidden"
-        ref={hSplit.containerRef}
-        style={{ flex: 1 - vSplit.fraction }}
-      >
-        {!selected ? (
-          <div className="flex-1 flex items-center justify-center text-content-muted text-sm">
-            Select a finding to view details
-          </div>
-        ) : (
-          <>
-            {/* Finding detail */}
-            <div
-              className="flex flex-col min-h-0 overflow-hidden border-r border-border"
-              style={{ flex: hSplit.fraction }}
-            >
+        <DataTable
+          columns={columns}
+          rows={items}
+          rowKey={(f) => f.id}
+          selectedKey={selected?.id ?? null}
+          onRowClick={setSelected}
+          onRowContextMenu={(e, f) => {
+            e.preventDefault()
+            setDetailMenu(null)
+            setRowMenu({ x: e.clientX, y: e.clientY, finding: f })
+          }}
+          rowClassName={(f) => (selected?.id === f.id ? 'bg-surface-hover' : '')}
+          sortColumn={sortColumn}
+          sortDir={sortDir}
+          onToggleSort={(key) => setSort(key as FindingSortColumn)}
+          keyboardNav
+          loading={loading}
+          emptyState={findingsEmpty}
+          virtual
+        />
+          </>
+        }
+        second={
+          !selected ? (
+            <div className="flex-1 flex items-center justify-center text-content-muted text-sm">
+              Select a finding to view details
+            </div>
+          ) : (
+            <SplitPane
+              direction="horizontal"
+              className="flex-1"
+              persistId="detect-detail"
+              defaultFraction={0.4}
+              firstClassName="border-r border-border"
+              first={
+                <>
               <div className="flex items-center gap-2 px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
                 {severityBadge(selected.severity)}
                 <span className="text-xs font-semibold text-content-primary truncate">
@@ -1072,48 +989,17 @@ function FindingsView() {
                   </button>
                 </div>
               </div>
-            </div>
-
-            <div className="drag-handle-h" {...hSplit.handleProps} />
-
-            {/* Evidence in context */}
-            <div
-              className="flex flex-col min-h-0 overflow-hidden"
-              style={{ flex: 1 - hSplit.fraction }}
-              onContextMenu={(e) => {
-                e.preventDefault()
-                setRowMenu(null)
-                setDetailMenu({ x: e.clientX, y: e.clientY })
-              }}
-            >
-              <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
-                <div className="flex items-center gap-0.5">
-                  {(['response', 'request', 'rendered'] as const).map((k) => (
-                    <TabButton key={k} active={activeDetailTab === k} onClick={() => setDetailTab(k)}>
-                      {k.charAt(0).toUpperCase() + k.slice(1)}
-                    </TabButton>
-                  ))}
-                  {detailLenses.map((l) => (
-                    <TabButton key={l.id} active={activeDetailTab === l.id} onClick={() => setDetailTab(l.id)}>
-                      {l.lens!.label}
-                    </TabButton>
-                  ))}
-                </div>
-                <div className="flex items-center gap-1 ml-auto">
-                  <Tooltip content="Line wrapping">
-                    <button
-                      onClick={() => setWrap((w) => !w)}
-                      className={`w-6 h-5 flex items-center justify-center rounded-sm leading-none ${
-                        wrap
-                          ? 'bg-accent text-content-primary'
-                          : 'bg-surface-input text-content-secondary hover:bg-surface-hover'
-                      }`}
-                    >
-                      <WrapText size={12} />
-                    </button>
-                  </Tooltip>
-                </div>
-              </div>
+                </>
+              }
+              second={
+                <div
+                  className="flex flex-col flex-1 min-h-0"
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    setRowMenu(null)
+                    setDetailMenu({ x: e.clientX, y: e.clientY })
+                  }}
+                >
               {!detailRaw ? (
                 <div className="flex-1 flex items-center justify-center text-content-muted text-sm px-4 text-center">
                   <span className="flex items-center gap-2">
@@ -1121,45 +1007,109 @@ function FindingsView() {
                     Request no longer in history - the finding and its evidence are kept.
                   </span>
                 </div>
-              ) : activeDetailTab === 'rendered' ? (
-                <div className="flex-1 relative min-h-0">
-                  <div className="absolute inset-0 overflow-auto">
-                    <ResponseRender raw={b64Decode(detailRaw.respRaw)} prettyJson={prettyJson} />
-                  </div>
-                </div>
-              ) : activeLens ? (
-                <div className="flex-1 relative min-h-0">
-                  <LensOutput
-                    scriptId={activeLens.id}
-                    part={activeLens.lens!.part === 'request' ? 'request' : 'response'}
-                    raw={b64Decode(
-                      activeLens.lens!.part === 'request' ? detailRaw.reqRaw : detailRaw.respRaw
-                    )}
-                    meta={{ host: selected.host, url: selected.url, method: selected.method }}
-                  />
-                </div>
               ) : (
-                <div className="flex-1 relative min-h-0">
-                  <div className="absolute inset-0 overflow-hidden">
-                    <CodeMirror
-                      value={rawForPane}
-                      theme={oneDark}
-                      readOnly={true}
-                      height="100%"
-                      extensions={
-                        wrap
-                          ? [EditorView.lineWrapping, ...highlightExtensions]
-                          : highlightExtensions
-                      }
-                      basicSetup={{ lineNumbers: true, foldGutter: false }}
-                    />
-                  </div>
-                </div>
+                <SplitPane
+                  direction="horizontal"
+                  className="flex-1"
+                  persistId="detect-reqresp"
+                  defaultFraction={0.5}
+                  firstClassName="border-r border-border"
+                  first={
+                    <>
+                      <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
+                        <span className="text-[11px] font-semibold text-content-secondary">Request</span>
+                        <div className="flex items-center gap-0.5 ml-1">
+                          <TabButton active={!activeReqLens} onClick={() => setReqTab('raw')}>
+                            Raw
+                          </TabButton>
+                          {reqLenses.map((l) => (
+                            <TabButton key={l.id} active={reqTab === l.id} onClick={() => setReqTab(l.id)}>
+                              {l.lens!.label}
+                            </TabButton>
+                          ))}
+                        </div>
+                      </div>
+                      {activeReqLens ? (
+                        <div className="flex-1 relative min-h-0">
+                          <LensOutput
+                            scriptId={activeReqLens.id}
+                            part="request"
+                            raw={reqDecoded}
+                            meta={{ host: selected.host, url: selected.url, method: selected.method }}
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex-1 relative min-h-0">
+                          <RawView value={reqDecoded} readOnly wrap={wrap} extensions={reqHighlight} />
+                        </div>
+                      )}
+                    </>
+                  }
+                  second={
+                    <>
+                      <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
+                        <span className="text-[11px] font-semibold text-content-secondary">Response</span>
+                        <div className="flex items-center gap-0.5 ml-1">
+                          <TabButton
+                            active={respTab !== 'rendered' && !activeRespLens}
+                            onClick={() => setRespTab('raw')}
+                          >
+                            Raw
+                          </TabButton>
+                          <TabButton active={respTab === 'rendered'} onClick={() => setRespTab('rendered')}>
+                            Rendered
+                          </TabButton>
+                          {respLenses.map((l) => (
+                            <TabButton key={l.id} active={respTab === l.id} onClick={() => setRespTab(l.id)}>
+                              {l.lens!.label}
+                            </TabButton>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-1 ml-auto">
+                          <Tooltip content="Line wrapping">
+                            <button
+                              onClick={() => setWrap((w) => !w)}
+                              className={`w-6 h-5 flex items-center justify-center rounded-sm leading-none ${
+                                wrap
+                                  ? 'bg-accent text-content-primary'
+                                  : 'bg-surface-input text-content-secondary hover:bg-surface-hover'
+                              }`}
+                            >
+                              <WrapText size={12} />
+                            </button>
+                          </Tooltip>
+                        </div>
+                      </div>
+                      {respTab === 'rendered' ? (
+                        <div className="flex-1 relative min-h-0">
+                          <div className="absolute inset-0 overflow-auto">
+                            <ResponseRender raw={respDecoded} prettyJson={prettyJson} />
+                          </div>
+                        </div>
+                      ) : activeRespLens ? (
+                        <div className="flex-1 relative min-h-0">
+                          <LensOutput
+                            scriptId={activeRespLens.id}
+                            part="response"
+                            raw={respDecoded}
+                            meta={{ host: selected.host, url: selected.url, method: selected.method }}
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex-1 relative min-h-0">
+                          <RawView value={respDecoded} readOnly wrap={wrap} extensions={respHighlight} />
+                        </div>
+                      )}
+                    </>
+                  }
+                />
               )}
-            </div>
-          </>
-        )}
-      </div>
+                </div>
+              }
+            />
+          )
+        }
+      />
 
       {rowMenu && (
         <ContextMenu
@@ -1242,6 +1192,7 @@ function RulesView({ mode }: { mode: 'passive' | 'active' }) {
   const [activeSigs, setActiveSigs] = useState<Record<string, SignatureCatalogItem[]>>({})
   // The signature (or single-engine check) whose read-only detail is open.
   const [activeDetail, setActiveDetail] = useState<SignatureCatalogItem | null>(null)
+  const detailTitleId = useId()
 
   const loadActive = useCallback(async () => {
     try {
@@ -1596,15 +1547,15 @@ function RulesView({ mode }: { mode: 'passive' | 'active' }) {
             >
               {showSettings ? 'Hide settings' : 'Settings'}
             </button>
-            <button
+            <Button
+              variant="forward"
               onClick={() => {
                 setModalRuleId(null)
                 setCreating(true)
               }}
-              className="text-xs px-3 py-1.5 rounded-sm bg-accent-tertiary hover:bg-accent-tertiary-hover text-black font-semibold"
             >
               + New rule
-            </button>
+            </Button>
           </>
         )}
       </div>
@@ -1742,26 +1693,17 @@ function RulesView({ mode }: { mode: 'passive' | 'active' }) {
         />
       )}
       {activeDetail && (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50"
-          onClick={() => setActiveDetail(null)}
-        >
-          <div
-            className="bg-surface-card border border-border rounded w-[40rem] max-w-[95vw] max-h-[80vh] overflow-y-auto p-4"
-            onClick={(e) => e.stopPropagation()}
-          >
+        <ModalShell onClose={() => setActiveDetail(null)} zIndexClass="z-[60]" widthClass="max-w-[40rem]" className="max-h-[80vh]" labelledBy={detailTitleId}>
+          <div className="overflow-y-auto p-4">
             <div className="flex items-center mb-2">
-              <h3 className="text-sm font-semibold text-content-primary">Rule detail</h3>
-              <button
-                onClick={() => setActiveDetail(null)}
-                className="ml-auto px-2 py-1 rounded-sm text-xs text-content-secondary hover:text-content-primary hover:bg-surface-input"
-              >
+              <h3 id={detailTitleId} className="text-sm font-semibold text-content-primary">Rule detail</h3>
+              <Button variant="subtle" size="sm" className="ml-auto" onClick={() => setActiveDetail(null)}>
                 Close
-              </button>
+              </Button>
             </div>
             <SignatureDetail sig={activeDetail} />
           </div>
-        </div>
+        </ModalShell>
       )}
     </div>
   )

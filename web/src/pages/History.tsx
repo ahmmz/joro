@@ -1,24 +1,23 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { b64DecodeLatin1 as b64Decode } from '../lib/bytes'
 import { useLocation, useNavigate } from 'react-router'
-import { Flag, WrapText, ChevronUp, ChevronDown } from 'lucide-react'
+import { Flag, ListFilter, WrapText } from 'lucide-react'
 import type { CapturedWSMessage } from '../lib/api'
-import CodeMirror from '@uiw/react-codemirror'
-import { EditorView } from '@codemirror/view'
-import { oneDark } from '@codemirror/theme-one-dark'
 import { api, type ScriptRun } from '../lib/api'
 import { ResponseRender, usePrettyJson } from '../components/ResponseRender'
 import LensOutput from '../components/LensOutput'
 import TabButton from '../components/TabButton'
 import RunOutput from '../components/automation/RunOutput'
+import ModalShell from '../components/ui/ModalShell'
 import { useLenses } from '../lib/lenses'
 import { EchoRequestPane } from '../components/echo/EchoRequestPane'
 import { RequestParams } from '../components/echo/RequestParams'
 import { useAutomationStore } from '../stores/automationStore'
 import { rawToCurl } from '../lib/httpTransform'
 import { RequestDetail, RequestSummary, SortColumn, useRequestStore } from '../stores/requestStore'
+import { useCompareStore, type Comparable } from '../stores/compareStore'
 import { useDeadDropStore } from '../stores/deadDropStore'
 import { useWSStore } from '../stores/wsStore'
-import { useResizable } from '../lib/useResizable'
 import ContextMenu from '../components/ContextMenu'
 import ConfirmModal from '../components/ConfirmModal'
 import { Tooltip } from '../components/Tooltip'
@@ -34,6 +33,13 @@ import { CONTENT_TYPE_OPTIONS } from '../lib/contentTypes'
 import { HTTP_METHOD_OPTIONS, buildStatusExpr } from '../lib/requestFilters'
 import MultiSelectDropdown from '../components/MultiSelectDropdown'
 import StatusFilter from '../components/StatusFilter'
+import SplitPane from '../components/ui/SplitPane'
+import ReqRespView from '../components/ui/ReqRespView'
+import RawView from '../components/ui/RawView'
+import DataTable, { type Column } from '../components/ui/DataTable'
+import { methodBadge, statusBadge } from '../lib/httpBadges'
+import FilterBar, { type FilterChip } from '../components/ui/FilterBar'
+import Button from '../components/ui/Button'
 
 const HIGHLIGHT_COLORS: { key: string; label: string; swatch: string; bg: string }[] = [
   { key: 'red', label: 'Red', swatch: '#E53935', bg: 'rgba(229, 57, 53, 0.18)' },
@@ -51,22 +57,6 @@ const HIGHLIGHT_BG_MAP: Record<string, string> = Object.fromEntries(
   HIGHLIGHT_COLORS.map((c) => [c.key, c.bg])
 )
 
-function methodBadge(method: string) {
-  const colors: Record<string, string> = {
-    GET: 'text-semantic-success',
-    POST: 'text-semantic-info',
-    PUT: 'text-semantic-warning',
-    DELETE: 'text-semantic-error',
-    PATCH: 'text-semantic-special',
-  }
-  return <span className={`font-bold ${colors[method] ?? 'text-content-secondary'}`}>{method}</span>
-}
-
-function statusBadge(code: number) {
-  const color = code < 300 ? 'text-semantic-success' : code < 400 ? 'text-semantic-warning' : 'text-semantic-error'
-  return <span className={color}>{code}</span>
-}
-
 function protocolBadge(proto?: string) {
   if (!proto || proto === 'HTTP/1.1') return null
   const label = proto.replace('HTTP/', 'h')
@@ -77,9 +67,6 @@ function protocolBadge(proto?: string) {
   )
 }
 
-function b64Decode(s: string) {
-  try { return atob(s) } catch { return s }
-}
 
 
 
@@ -138,7 +125,6 @@ function WSHistory() {
   const [hostFilter, setHostFilter] = useState('')
   const [msgMenu, setMsgMenu] = useState<{ x: number; y: number; msg: CapturedWSMessage } | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
-  const vSplit = useResizable('vertical', 0.4)
   const navigate = useNavigate()
 
   function sendWSToManipulate(msg: CapturedWSMessage) {
@@ -217,9 +203,14 @@ function WSHistory() {
   }, [items, selectedConnectionId])
 
   return (
-    <div className="flex flex-col flex-1 min-h-0" ref={vSplit.containerRef}>
-      {/* Top: connections */}
-      <div className="flex flex-col min-h-0 overflow-hidden" style={{ flex: vSplit.fraction }}>
+    <div className="flex flex-col flex-1 min-h-0">
+      <SplitPane
+        direction="vertical"
+        className="flex-1"
+        persistId="ws-history"
+        defaultFraction={0.4}
+        first={
+          <>
         <div className="flex items-center gap-3 px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
           <label className="flex items-center gap-1.5">
             <span className="text-xs text-content-muted">Host</span>
@@ -229,12 +220,9 @@ function WSHistory() {
               onChange={(e) => setHostFilter(e.target.value)}
             />
           </label>
-          <button
-            onClick={() => setConfirmClear(true)}
-            className="text-xs px-3 py-1 rounded-sm bg-semantic-error-bg hover:bg-semantic-error-hover text-content-primary font-semibold shrink-0"
-          >
+          <Button variant="destructive" size="sm" className="shrink-0" onClick={() => setConfirmClear(true)}>
             Clear
-          </button>
+          </Button>
           <span className="text-content-muted text-xs ml-auto">
             {connections.length} connections, {total} messages
           </span>
@@ -242,7 +230,7 @@ function WSHistory() {
 
         <div className="flex-1 overflow-auto min-h-0">
           {loading && <div className="text-content-muted text-sm p-4">Loading...</div>}
-          <table className="w-full text-xs">
+          <table className="w-full text-xs font-mono">
             <thead className="sticky top-0 bg-surface-card text-content-muted uppercase">
               <tr>
                 <th className="px-2 py-1 text-left">Host</th>
@@ -269,12 +257,10 @@ function WSHistory() {
             </tbody>
           </table>
         </div>
-      </div>
-
-      <div className="drag-handle-v" {...vSplit.handleProps} />
-
-      {/* Bottom: messages */}
-      <div className="flex flex-col min-h-0 overflow-hidden" style={{ flex: 1 - vSplit.fraction }}>
+          </>
+        }
+        second={
+          <>
         {selectedConnectionId ? (
           <>
             <div className="px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
@@ -282,7 +268,7 @@ function WSHistory() {
             </div>
             <div className="flex flex-1 min-h-0">
               <div className="flex-1 overflow-auto min-h-0">
-                <table className="w-full text-xs">
+                <table className="w-full text-xs font-mono">
                   <thead className="sticky top-0 bg-surface-card text-content-muted uppercase">
                     <tr>
                       <th className="px-2 py-1 text-left w-8">Dir</th>
@@ -328,16 +314,7 @@ function WSHistory() {
                     <span className="text-xs text-content-muted">{selectedMessage.payloadLength}B</span>
                   </div>
                   <div className="flex-1 relative min-h-0">
-                    <div className="absolute inset-0 overflow-hidden">
-                      <CodeMirror
-                        value={selectedMessage.payload}
-                        theme={oneDark}
-                        readOnly={true}
-                        height="100%"
-                        extensions={[EditorView.lineWrapping]}
-                        basicSetup={{ lineNumbers: true, foldGutter: false }}
-                      />
-                    </div>
+                    <RawView value={selectedMessage.payload} readOnly wrap />
                   </div>
                 </div>
               )}
@@ -348,7 +325,9 @@ function WSHistory() {
             Select a connection to view messages
           </div>
         )}
-      </div>
+          </>
+        }
+      />
 
       {msgMenu && (
         <ContextMenu
@@ -395,13 +374,6 @@ function HTTPHistory() {
     }
   }
 
-  const sortIndicator = (col: SortColumn): ReactNode =>
-    sortColumn === col
-      ? (sortDir === 'asc'
-          ? <ChevronUp size={11} className="inline ml-0.5 align-[-1px]" />
-          : <ChevronDown size={11} className="inline ml-0.5 align-[-1px]" />)
-      : null
-
   const sortedItems = useMemo(() => {
     const sorted = [...items]
     sorted.sort((a, b) => {
@@ -429,6 +401,9 @@ function HTTPHistory() {
   const [menuRun, setMenuRun] = useState<ScriptRun | null>(null)
   const [rowMenu, setRowMenu] = useState<{ x: number; y: number; itemId: string } | null>(null)
   const [detailMenu, setDetailMenu] = useState<{ x: number; y: number } | null>(null)
+  // Multi-select: a Set of request ids, with a bulk context menu when 2+ are selected.
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [bulkMenu, setBulkMenu] = useState<{ x: number; y: number } | null>(null)
 
   const settings = useSettingsStore((s) => s.settings)
   const teamMode = !!(settings?.listenerUrl && settings?.teamToken && settings?.teamNickname)
@@ -478,43 +453,6 @@ function HTTPHistory() {
   const activeRespTab = tabOr(respTab, respLenses, ['raw', 'render', 'echo'])
   const activeReqTab = tabOr(reqTab, reqLenses, ['raw', 'params'])
 
-  const tableRef = useRef<HTMLDivElement>(null)
-  const selectedRowRef = useRef<HTMLTableRowElement>(null)
-  const vSplit = useResizable('vertical', 0.5)
-  const hSplit = useResizable('horizontal', 0.5)
-
-  // Arrow key navigation
-  useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return
-      // Don't hijack if user is in an input
-      if ((e.target as HTMLElement).tagName === 'INPUT') return
-      e.preventDefault()
-
-      const currentIndex = selectedDetail
-        ? sortedItems.findIndex((item) => item.id === selectedDetail.id)
-        : -1
-
-      let nextIndex: number
-      if (e.key === 'ArrowDown') {
-        nextIndex = currentIndex < sortedItems.length - 1 ? currentIndex + 1 : currentIndex
-      } else {
-        nextIndex = currentIndex > 0 ? currentIndex - 1 : 0
-      }
-
-      if (nextIndex !== currentIndex && sortedItems[nextIndex]) {
-        selectRequest(sortedItems[nextIndex])
-      }
-    }
-    document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [sortedItems, selectedDetail]) // eslint-disable-line
-
-  // Scroll selected row into view
-  useEffect(() => {
-    selectedRowRef.current?.scrollIntoView({ block: 'nearest' })
-  }, [selectedDetail?.id])
-
   // Load highlights on mount.
   useEffect(() => { loadHighlights() }, []) // eslint-disable-line
 
@@ -557,7 +495,8 @@ function HTTPHistory() {
   // two context menus have different things in hand — the row menu has a
   // RequestSummary, the detail menu a RequestDetail — and having each reach for
   // its own handle is how this shipped broken the first time.
-  async function sendToChain(seq: number) {
+  async function sendSeqsToChain(seqs: number[]) {
+    if (seqs.length === 0) return
     const { active: open, activeDirty } = useChainStore.getState()
     // The append runs server-side against the saved chain and comes back whole,
     // so accepting it would silently discard unsaved inspector edits.
@@ -566,13 +505,15 @@ function HTTPHistory() {
       return
     }
     try {
-      const chain = await api.chainFromHistory([seq], open ? undefined : 'chain', open?.id)
+      const chain = await api.chainFromHistory(seqs, open ? undefined : 'chain', open?.id)
       useChainStore.getState().setActive(chain)
       navigate('/chain')
     } catch (e) {
       addToast(String((e as Error).message ?? e), 'error')
     }
   }
+  // The single-row menus add one step; the bulk menu adds the whole selection at once.
+  const sendToChain = (seq: number) => sendSeqsToChain([seq])
 
   async function flagToTeam() {
     if (!selectedDetail) return
@@ -699,13 +640,129 @@ function HTTPHistory() {
     navigate('/history', { replace: true })
   }, [deepLinkLocation.state]) // eslint-disable-line
 
+  // Keep the multi-selection in step with the loaded rows: drop ids no longer present
+  // (a filter change, or ring-buffer eviction), so every bulk action works on rows in
+  // hand. Live-streamed appends keep existing selections — their ids are still present.
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev
+      const present = new Set<string>()
+      for (const i of items) if (prev.has(i.id)) present.add(i.id)
+      return present.size === prev.size ? prev : present
+    })
+  }, [items])
+
+  // Escape clears the selection — but only when nothing else owns Escape (a menu, a
+  // modal, or a focused field), so it never fights closing an overlay.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key !== 'Escape' || selectedIds.size === 0) return
+      if (rowMenu || bulkMenu || detailMenu || menuRun || confirmClearAll) return
+      const tag = (e.target as HTMLElement).tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      setSelectedIds(new Set())
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [selectedIds, rowMenu, bulkMenu, detailMenu, menuRun, confirmClearAll])
+
   async function selectRequest(item: RequestSummary) {
     const detail = await api.getRequest(item.id)
     setSelectedDetail(detail as RequestDetail)
   }
 
+  // Pin a row into the compare tray (or un-pin it). The bytes are fetched lazily,
+  // only when the diff is actually opened, so pinning a row never loads it.
+  function pinForCompare(id: string, summary?: RequestSummary) {
+    useCompareStore.getState().toggle({
+      id,
+      label: summary ? `#${summary.seq} ${summary.method} ${summary.url}` : id,
+      resolve: async () => {
+        const d = (await api.getRequest(id)) as RequestDetail
+        return { request: b64Decode(d.reqRaw), response: b64Decode(d.respRaw ?? '') }
+      },
+    })
+  }
+
   function clearAll() {
     setConfirmClearAll(true)
+  }
+
+  // --- Bulk actions over the current multi-selection -------------------------------------
+  // selectedIds is pruned to loaded rows (above), so the selected summaries are in hand.
+  const selectedSummaries = () => sortedItems.filter((i) => selectedIds.has(i.id))
+  const clearSelection = () => {
+    setSelectedIds(new Set())
+    setBulkMenu(null)
+  }
+
+  const bulkHighlight = (color: string) => {
+    for (const id of selectedIds) setHighlight(id, color)
+  }
+  const bulkClearHighlight = () => {
+    for (const id of selectedIds) removeHighlight(id)
+  }
+  const bulkAddToChain = () => sendSeqsToChain(selectedSummaries().map((i) => i.seq))
+
+  async function bulkStageDeadDrop() {
+    const ids = selectedSummaries().map((i) => i.id)
+    let staged = 0
+    for (const id of ids) {
+      try {
+        stageDetailForDeadDrop((await api.getRequest(id)) as RequestDetail)
+        staged++
+      } catch {
+        /* skip the ones that fail; report the rest */
+      }
+    }
+    addToast(`Staged ${staged} for Dead Drop`, staged ? 'info' : 'error')
+  }
+
+  async function bulkFlag() {
+    const ids = selectedSummaries().map((i) => i.id)
+    let flagged = 0
+    for (const id of ids) {
+      try {
+        const d = (await api.getRequest(id)) as RequestDetail
+        await api.flagRequest({ host: d.host, method: d.method, url: d.url, status: d.statusCode, reqRaw: d.reqRaw, respRaw: d.respRaw })
+        flagged++
+      } catch {
+        /* skip failures */
+      }
+    }
+    addToast(`Flagged ${flagged} to team`, flagged ? 'info' : 'error')
+  }
+
+  const bulkCopyUrls = () => copyText(selectedSummaries().map((i) => i.url).join('\n'))
+
+  async function bulkCopyCurl() {
+    const ids = selectedSummaries().map((i) => i.id)
+    const curls: string[] = []
+    for (const id of ids) {
+      try {
+        const d = (await api.getRequest(id)) as RequestDetail
+        curls.push(rawToCurl(b64Decode(d.reqRaw), d.url))
+      } catch {
+        /* skip failures */
+      }
+    }
+    if (curls.length) copyText(curls.join('\n\n'))
+  }
+
+  // Compare is a 2-way byte diff, so this is offered only at exactly two selected: it
+  // replaces the compare tray with the pair and opens the diff directly.
+  function bulkCompare() {
+    const picked = selectedSummaries()
+    if (picked.length !== 2) return
+    const toComparable = (s: RequestSummary): Comparable => ({
+      id: s.id,
+      label: `#${s.seq} ${s.method} ${s.url}`,
+      resolve: async () => {
+        const d = (await api.getRequest(s.id)) as RequestDetail
+        return { request: b64Decode(d.reqRaw), response: b64Decode(d.respRaw ?? '') }
+      },
+    })
+    useCompareStore.getState().showPair(toComparable(picked[0]), toComparable(picked[1]))
   }
 
   // The right-clicked row's capture sequence. Taken from the summary the table
@@ -714,53 +771,149 @@ function HTTPHistory() {
   const rowSummary = rowMenu ? sortedItems.find((i) => i.id === rowMenu.itemId) : undefined
   const rowSeq = rowSummary?.seq
 
+  // Column definitions for the shared DataTable. Keys match SortColumn so a header click
+  // round-trips through toggleSort; cells keep the original badges and the protocol mark.
+  const columns: Column<RequestSummary>[] = [
+    { key: 'seq', header: '#', width: 'w-12', align: 'right', sortable: true, cellClassName: 'text-content-muted', cell: (i) => i.seq },
+    { key: 'method', header: 'Method', width: 'w-16', sortable: true, cell: (i) => methodBadge(i.method) },
+    { key: 'statusCode', header: 'Status', width: 'w-16', sortable: true, cell: (i) => statusBadge(i.statusCode) },
+    { key: 'contentType', header: 'Type', width: 'w-32', sortable: true, cellClassName: 'truncate max-w-[8rem] text-content-muted', cell: (i) => shortenContentType(i.contentType) },
+    { key: 'url', header: 'URL', sortable: true, cellClassName: 'truncate max-w-xs text-content-secondary', cell: (i) => <>{protocolBadge(i.protocol)}{i.url}</> },
+    { key: 'timestamp', header: 'Time', width: 'w-20', sortable: true, cellClassName: 'text-content-muted', cell: (i) => (i.timestamp ? new Date(i.timestamp).toISOString().slice(11, 19) + ' UTC' : '') },
+    { key: 'responseSize', header: 'Size', width: 'w-16', align: 'right', sortable: true, cellClassName: 'text-content-muted', cell: (i) => formatSize(i.responseSize) },
+    { key: 'ms', header: 'ms', width: 'w-16', align: 'right', cellClassName: 'text-content-muted', cell: (i) => i.durationMs },
+  ]
+
+  // Every active filter surfaces as a chip in the always-visible bar, so the control panel
+  // (opened by "Add filter") can stay closed without hiding that a filter is narrowing the
+  // view. The common filters come first; clearing a chip disables that filter, leaving the
+  // persisted ones' typed value (and localStorage) in place to re-enable.
+  const advChips: FilterChip[] = []
+  if (filter.host)
+    advChips.push({ key: 'host', label: `Host: ${filter.host}`, onClear: () => setFilter({ host: '' }) })
+  if (filter.methods.length > 0)
+    advChips.push({
+      key: 'method',
+      label: `Method: ${filter.methods.join(', ')}`,
+      onClear: () => setFilter({ methods: [] }),
+    })
+  if (filter.statusClasses.length > 0 || filter.statusCodes)
+    advChips.push({
+      key: 'status',
+      label: `Status: ${[...filter.statusClasses, filter.statusCodes].filter(Boolean).join(', ')}`,
+      onClear: () => setFilter({ statusClasses: [], statusCodes: '' }),
+    })
+  if (filter.scopeOnly)
+    advChips.push({ key: 'scope', label: 'In scope', onClear: () => setFilter({ scopeOnly: false }) })
+  if (filter.contentTypes.length > 0)
+    advChips.push({
+      key: 'ctype',
+      label: `Type: ${filter.contentTypes.map((k) => CONTENT_TYPE_OPTIONS.find((o) => o.key === k)?.label ?? k).join(', ')}`,
+      onClear: () => setFilter({ contentTypes: [] }),
+    })
+  if (filter.extMode)
+    advChips.push({
+      key: 'ext',
+      label: `${filter.extMode === 'exclude' ? 'Exclude' : 'Include'} ext`,
+      onClear: () => { setFilter({ extMode: '' }); localStorage.setItem('joro-history-extMode', '') },
+    })
+  if (filter.contentMode)
+    advChips.push({
+      key: 'content',
+      label: `${filter.contentMode === 'exclude' ? 'Exclude' : 'Include'} content${filter.contentRegex ? ' (regex)' : ''}`,
+      onClear: () => { setFilter({ contentMode: '' }); localStorage.setItem('joro-history-contentMode', '') },
+    })
+  const advCount = advChips.length
+
   return (
-    <div className="flex flex-col flex-1 min-h-0" ref={vSplit.containerRef}>
-      {/* Top: request table */}
-      <div className="flex flex-col min-h-0 overflow-hidden" style={{ flex: vSplit.fraction }}>
-        {/* Filter bar */}
-        <div className="border-b border-border bg-surface-card shrink-0">
-          {/* Row 0: Section label */}
-          <div className="px-2 pt-1.5 pb-0.5">
-            <span className="text-xs text-content-muted font-semibold">Filters</span>
-          </div>
-          {/* Row 1: Primary filters */}
-          <div className="flex flex-wrap items-center gap-2 lg:gap-3 px-2 py-1.5">
-            <label className="flex items-center gap-1.5">
-              <span className="text-xs text-content-muted">Host</span>
-              <Tooltip content="Filter by hostname (substring match)">
-                <input
-                  className="bg-surface-input text-xs px-2 py-1.5 rounded-sm border border-border w-24 lg:w-32"
-                  value={filter.host}
-                  onChange={(e) => setFilter({ host: e.target.value })}
-                />
-              </Tooltip>
-            </label>
-            <MultiSelectDropdown
-              label="Method"
-              options={HTTP_METHOD_OPTIONS}
-              selected={filter.methods}
-              onChange={(methods) => setFilter({ methods })}
-              tooltip="Filter by HTTP method - select any number"
-            />
-            <StatusFilter
-              classes={filter.statusClasses}
-              codes={filter.statusCodes}
-              onChange={setFilter}
-            />
-            <label className="flex items-center gap-1.5 flex-1 min-w-0">
-              <span className="text-xs text-content-muted">URL</span>
-              <Tooltip content="Search within request URLs">
-                <input
-                  className="bg-surface-input text-xs px-2 py-1.5 rounded-sm border border-border flex-1 min-w-24"
-                  value={filter.search}
-                  onChange={(e) => setFilter({ search: e.target.value })}
-                />
-              </Tooltip>
-            </label>
-          </div>
-          {/* Row 2: Response filters */}
-          <div className="flex flex-wrap items-center gap-2 lg:gap-3 px-2 py-1.5 border-t border-border-subtle">
+    <div className="flex flex-col flex-1 min-h-0">
+      <SplitPane
+        direction="vertical"
+        className="flex-1"
+        persistId="history-main"
+        defaultFraction={0.5}
+        first={
+          <>
+            <FilterBar
+              advancedLabel="Add filter"
+              advancedIcon={<ListFilter size={12} />}
+              advancedActiveCount={advCount}
+              chips={advChips}
+              info={
+                <>
+                  {selectedIds.size > 1 && (
+                    <span className="flex items-center gap-1.5 text-accent-secondary font-medium">
+                      {selectedIds.size} selected
+                      <button
+                        onClick={clearSelection}
+                        className="text-content-muted hover:text-content-primary underline-offset-2 hover:underline"
+                      >
+                        Clear
+                      </button>
+                      <span className="w-px h-3.5 bg-border mx-0.5" />
+                    </span>
+                  )}
+                  <span>Showing {items.length} of {total}</span>
+                  <label className="flex items-center gap-1.5 ml-auto">
+                    <span>Limit</span>
+                    <select
+                      className="bg-surface-input text-xs px-1.5 py-0.5 rounded-sm border border-border text-content-primary"
+                      value={filter.limit}
+                      onChange={(e) => setFilter({ limit: Number(e.target.value) })}
+                    >
+                      <option value={0}>All</option>
+                      <option value={50}>50</option>
+                      <option value={100}>100</option>
+                      <option value={200}>200</option>
+                      <option value={500}>500</option>
+                      <option value={1000}>1000</option>
+                    </select>
+                  </label>
+                  <Tooltip content="Delete all captured requests">
+                    <Button variant="danger" size="sm" onClick={clearAll}>Clear</Button>
+                  </Tooltip>
+                </>
+              }
+              primary={
+                <label className="flex items-center gap-1.5 flex-1 min-w-0">
+                  <span className="text-xs text-content-muted">Search</span>
+                  <Tooltip content="Search within request URLs">
+                    <input
+                      placeholder="Filter requests by URL…"
+                      className="bg-surface-input text-xs px-2 py-1.5 rounded-sm border border-border flex-1 min-w-24"
+                      value={filter.search}
+                      onChange={(e) => setFilter({ search: e.target.value })}
+                    />
+                  </Tooltip>
+                </label>
+              }
+              advanced={
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2 lg:gap-3">
+                    <label className="flex items-center gap-1.5">
+                      <span className="text-xs text-content-muted">Host</span>
+                      <Tooltip content="Filter by hostname (substring match)">
+                        <input
+                          className="bg-surface-input text-xs px-2 py-1.5 rounded-sm border border-border w-32 lg:w-40"
+                          value={filter.host}
+                          onChange={(e) => setFilter({ host: e.target.value })}
+                        />
+                      </Tooltip>
+                    </label>
+                    <MultiSelectDropdown
+                      label="Method"
+                      options={HTTP_METHOD_OPTIONS}
+                      selected={filter.methods}
+                      onChange={(methods) => setFilter({ methods })}
+                      tooltip="Filter by HTTP method - select any number"
+                    />
+                    <StatusFilter
+                      classes={filter.statusClasses}
+                      codes={filter.statusCodes}
+                      onChange={setFilter}
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 lg:gap-3">
             <Tooltip content="Show only responses matching selected content types"><span className="text-xs text-content-muted shrink-0">Response Type</span></Tooltip>
             <div className="flex flex-wrap items-center gap-2">
               {CONTENT_TYPE_OPTIONS.map((opt) => (
@@ -836,9 +989,8 @@ function HTTPHistory() {
                 <span className="text-xs text-content-secondary">In Scope</span>
               </label>
             </Tooltip>
-          </div>
-          {/* Row 3: Content search (raw request + response bytes) */}
-          <div className="flex flex-wrap items-center gap-2 lg:gap-3 px-2 py-1.5 border-t border-border-subtle">
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 lg:gap-3">
             <Tooltip content="Match a string or regex against the raw request and response bytes"><span className="text-xs text-content-muted shrink-0">Content</span></Tooltip>
             <Tooltip content="Hide requests whose request/response contains this">
               <label className="flex items-center gap-1 cursor-pointer">
@@ -895,127 +1047,78 @@ function HTTPHistory() {
                 }}
               />
             </Tooltip>
-          </div>
-        </div>
-
-        {/* Info bar */}
-        <div className="flex items-center gap-3 text-content-muted text-xs px-2 py-1 border-b border-border bg-surface-card shrink-0">
-          <span>Showing {items.length} of {total}</span>
-          <label className="flex items-center gap-1.5 ml-auto">
-            <span>Limit</span>
-            <select
-              className="bg-surface-input text-xs px-1.5 py-0.5 rounded-sm border border-border text-content-primary"
-              value={filter.limit}
-              onChange={(e) => setFilter({ limit: Number(e.target.value) })}
-            >
-              <option value={0}>All</option>
-              <option value={50}>50</option>
-              <option value={100}>100</option>
-              <option value={200}>200</option>
-              <option value={500}>500</option>
-              <option value={1000}>1000</option>
-            </select>
-          </label>
-          <Tooltip content="Delete all captured requests">
-            <button
-              onClick={clearAll}
-              className="text-xs px-3 py-1 rounded-sm bg-semantic-error-bg hover:bg-semantic-error-hover text-content-primary font-semibold shrink-0"
-            >
-              Clear
-            </button>
-          </Tooltip>
-        </div>
-
-        {/* Table */}
-        <div className="flex-1 overflow-auto min-h-0" ref={tableRef}>
-          {loading && <div className="text-content-muted text-sm p-4">Loading...</div>}
-          <table className="w-full text-xs">
-            <thead className="sticky top-0 bg-surface-card text-content-muted uppercase">
-              <tr>
-                <th className="px-2 py-1 text-right w-12 cursor-pointer select-none hover:text-content-primary" onClick={() => toggleSort('seq')}>#{sortIndicator('seq')}</th>
-                <th className="px-2 py-1 text-left w-16 cursor-pointer select-none hover:text-content-primary" onClick={() => toggleSort('method')}>Method{sortIndicator('method')}</th>
-                <th className="px-2 py-1 text-left w-16 cursor-pointer select-none hover:text-content-primary" onClick={() => toggleSort('statusCode')}>Status{sortIndicator('statusCode')}</th>
-                <th className="px-2 py-1 text-left w-32 cursor-pointer select-none hover:text-content-primary" onClick={() => toggleSort('contentType')}>Type{sortIndicator('contentType')}</th>
-                <th className="px-2 py-1 text-left cursor-pointer select-none hover:text-content-primary" onClick={() => toggleSort('url')}>URL{sortIndicator('url')}</th>
-                <th className="px-2 py-1 text-left w-20 cursor-pointer select-none hover:text-content-primary" onClick={() => toggleSort('timestamp')}>Time{sortIndicator('timestamp')}</th>
-                <th className="px-2 py-1 text-right w-16 cursor-pointer select-none hover:text-content-primary" onClick={() => toggleSort('responseSize')}>Size{sortIndicator('responseSize')}</th>
-                <th className="px-2 py-1 text-right w-16">ms</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sortedItems.map((item) => (
-                <tr
-                  key={item.id}
-                  ref={selectedDetail?.id === item.id ? selectedRowRef : undefined}
-                  className={`border-b border-border-subtle cursor-pointer hover:bg-surface-hover ${
-                    selectedDetail?.id === item.id && !highlights[item.id] ? 'bg-surface-hover' : ''
-                  }`}
-                  style={highlights[item.id] ? { backgroundColor: HIGHLIGHT_BG_MAP[highlights[item.id]] } : undefined}
-                  onClick={() => selectRequest(item)}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    setDetailMenu(null)
-                    setRowMenu({ x: e.clientX, y: e.clientY, itemId: item.id })
-                  }}
-                >
-                  <td className="px-2 py-1 text-right text-content-muted">{item.seq}</td>
-                  <td className="px-2 py-1">{methodBadge(item.method)}</td>
-                  <td className="px-2 py-1">{statusBadge(item.statusCode)}</td>
-                  <td className="px-2 py-1 truncate max-w-[8rem] text-content-muted">{shortenContentType(item.contentType)}</td>
-                  <td className="px-2 py-1 truncate max-w-xs text-content-secondary">{protocolBadge(item.protocol)}{item.url}</td>
-                  <td className="px-2 py-1 text-content-muted">{item.timestamp ? new Date(item.timestamp).toISOString().slice(11, 19) + ' UTC' : ''}</td>
-                  <td className="px-2 py-1 text-right text-content-muted">{formatSize(item.responseSize)}</td>
-                  <td className="px-2 py-1 text-right text-content-muted">{item.durationMs}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Vertical drag handle */}
-      <div className="drag-handle-v" {...vSplit.handleProps} />
-
-      {/* Bottom: detail panels side by side */}
-      <div
-        className="flex min-h-0 overflow-hidden"
-        ref={hSplit.containerRef}
-        style={{ flex: 1 - vSplit.fraction }}
-        onContextMenu={(e) => {
-          if (!selectedDetail) return
-          e.preventDefault()
-          setRowMenu(null)
-          setDetailMenu({ x: e.clientX, y: e.clientY })
-        }}
-      >
-        {selectedDetail ? (
-          <>
-            {/* Request panel */}
-            <div className="flex flex-col min-h-0 overflow-hidden" style={{ flex: hSplit.fraction }}>
-              <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
-                <span className="text-xs font-semibold text-content-primary">Request</span>
-                <div className="flex items-center gap-0.5 ml-2">
-                  <TabButton active={activeReqTab === 'raw'} onClick={() => setReqTab('raw')}>
-                    Raw
-                  </TabButton>
-                  <TabButton active={activeReqTab === 'params'} onClick={() => setReqTab('params')}>
-                    Parameters
-                  </TabButton>
-                  {reqLenses.map((l) => (
-                    <TabButton
-                      key={l.id}
-                      active={activeReqTab === l.id}
-                      onClick={() => setReqTab(l.id)}
-                    >
-                      {l.lens!.label}
-                    </TabButton>
-                  ))}
+                  </div>
                 </div>
-                <div className="flex items-center gap-1 ml-auto">
-                  {activeReqTab === 'raw' && (
+              }
+            />
+            <DataTable
+              columns={columns}
+              rows={sortedItems}
+              rowKey={(i) => i.id}
+              selectedKey={selectedDetail?.id ?? null}
+              onRowClick={selectRequest}
+              selectable
+              selectedKeys={selectedIds}
+              onSelectionChange={setSelectedIds}
+              onRowContextMenu={(e, item) => {
+                e.preventDefault()
+                setDetailMenu(null)
+                // Right-clicking inside a multi-selection acts on the whole set; otherwise
+                // the single-row menu acts on the clicked row and leaves the selection alone.
+                if (selectedIds.size > 1 && selectedIds.has(item.id)) {
+                  setRowMenu(null)
+                  setBulkMenu({ x: e.clientX, y: e.clientY })
+                } else {
+                  setBulkMenu(null)
+                  setRowMenu({ x: e.clientX, y: e.clientY, itemId: item.id })
+                }
+              }}
+              // Backgrounds that must win over the zebra stripe are set inline: an explicit
+              // highlight tint first, else the accent (burgundy) wash on the detail-selected row.
+              rowStyle={(i) => {
+                if (highlights[i.id]) return { backgroundColor: HIGHLIGHT_BG_MAP[highlights[i.id]] }
+                if (selectedDetail?.id === i.id)
+                  return { backgroundColor: 'color-mix(in srgb, var(--color-accent) 22%, transparent)' }
+                return undefined
+              }}
+              sortColumn={sortColumn}
+              sortDir={sortDir}
+              onToggleSort={(key) => toggleSort(key as SortColumn)}
+              keyboardNav
+              loading={loading}
+              virtual
+            />
+          </>
+        }
+        second={
+          selectedDetail ? (
+            <ReqRespView
+              className="flex-1"
+              persistId="history-detail"
+              defaultFraction={0.5}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                setRowMenu(null)
+                setDetailMenu({ x: e.clientX, y: e.clientY })
+              }}
+              request={{
+                title: 'Request',
+                tabs: (
+                  <>
+                    <TabButton active={activeReqTab === 'raw'} onClick={() => setReqTab('raw')}>Raw</TabButton>
+                    <TabButton active={activeReqTab === 'params'} onClick={() => setReqTab('params')}>Parameters</TabButton>
+                    {reqLenses.map((l) => (
+                      <TabButton key={l.id} active={activeReqTab === l.id} onClick={() => setReqTab(l.id)}>
+                        {l.lens!.label}
+                      </TabButton>
+                    ))}
+                  </>
+                ),
+                actions:
+                  activeReqTab === 'raw' ? (
                     <Tooltip content="Line wrapping">
                       <button
-                        onClick={() => setWrapReq(w => !w)}
+                        onClick={() => setWrapReq((w) => !w)}
                         className={`w-6 h-5 flex items-center justify-center rounded-sm leading-none ${
                           wrapReq ? 'bg-accent text-content-primary' : 'bg-surface-input text-content-secondary hover:bg-surface-hover'
                         }`}
@@ -1023,62 +1126,40 @@ function HTTPHistory() {
                         <WrapText size={12} />
                       </button>
                     </Tooltip>
-                  )}
-                </div>
-              </div>
-              <div className="flex-1 relative min-h-0">
-                {activeReqTab === 'raw' ? (
-                  <div className="absolute inset-0 overflow-hidden">
-                    <CodeMirror
-                      value={b64Decode(selectedDetail.reqRaw)}
-                      theme={oneDark}
-                      readOnly={true}
-                      height="100%"
-                      extensions={wrapReq ? [EditorView.lineWrapping] : []}
-                      basicSetup={{ lineNumbers: true, foldGutter: false }}
+                  ) : null,
+                body:
+                  activeReqTab === 'raw' ? (
+                    <RawView value={b64Decode(selectedDetail.reqRaw)} wrap={wrapReq} readOnly />
+                  ) : activeReqTab === 'params' ? (
+                    <RequestParams requestId={selectedDetail.id} />
+                  ) : (
+                    <LensOutput
+                      scriptId={activeReqTab}
+                      part="request"
+                      raw={b64Decode(selectedDetail.reqRaw)}
+                      meta={{ host: selectedDetail.host, url: selectedDetail.url }}
                     />
-                  </div>
-                ) : activeReqTab === 'params' ? (
-                  <RequestParams requestId={selectedDetail.id} />
-                ) : (
-                  <LensOutput
-                    scriptId={activeReqTab}
-                    part="request"
-                    raw={b64Decode(selectedDetail.reqRaw)}
-                    meta={{ host: selectedDetail.host, url: selectedDetail.url }}
-                  />
-                )}
-              </div>
-            </div>
-
-            {/* Horizontal drag handle */}
-            <div className="drag-handle-h" {...hSplit.handleProps} />
-
-            {/* Response panel */}
-            <div className="flex flex-col min-h-0 overflow-hidden" style={{ flex: 1 - hSplit.fraction }}>
-              <div className="flex items-center gap-1 px-2 py-1.5 border-b border-border bg-surface-card shrink-0">
-                <span className="text-xs font-semibold text-content-primary">Response</span>
-                <div className="flex items-center gap-0.5 ml-2">
-                  <TabButton active={activeRespTab === 'raw'} onClick={() => setRespTab('raw')}>
-                    Raw
-                  </TabButton>
-                  <TabButton active={activeRespTab === 'render'} onClick={() => setRespTab('render')}>
-                    Render
-                  </TabButton>
-                  <TabButton active={activeRespTab === 'echo'} onClick={() => setRespTab('echo')}>
-                    Reflections
-                  </TabButton>
-                  {respLenses.map((l) => (
-                    <TabButton key={l.id} active={activeRespTab === l.id} onClick={() => setRespTab(l.id)}>
-                      {l.lens!.label}
-                    </TabButton>
-                  ))}
-                </div>
-                <div className="flex items-center gap-1 ml-auto">
-                  {activeRespTab === 'raw' ? (
+                  ),
+              }}
+              response={{
+                title: 'Response',
+                tabs: (
+                  <>
+                    <TabButton active={activeRespTab === 'raw'} onClick={() => setRespTab('raw')}>Raw</TabButton>
+                    <TabButton active={activeRespTab === 'render'} onClick={() => setRespTab('render')}>Render</TabButton>
+                    <TabButton active={activeRespTab === 'echo'} onClick={() => setRespTab('echo')}>Reflections</TabButton>
+                    {respLenses.map((l) => (
+                      <TabButton key={l.id} active={activeRespTab === l.id} onClick={() => setRespTab(l.id)}>
+                        {l.lens!.label}
+                      </TabButton>
+                    ))}
+                  </>
+                ),
+                actions:
+                  activeRespTab === 'raw' ? (
                     <Tooltip content="Line wrapping">
                       <button
-                        onClick={() => setWrapResp(w => !w)}
+                        onClick={() => setWrapResp((w) => !w)}
                         className={`w-6 h-5 flex items-center justify-center rounded-sm leading-none ${
                           wrapResp ? 'bg-accent text-content-primary' : 'bg-surface-input text-content-secondary hover:bg-surface-hover'
                         }`}
@@ -1097,47 +1178,36 @@ function HTTPHistory() {
                         {'{ }'}
                       </button>
                     </Tooltip>
-                  ) : null}
-                </div>
-              </div>
-              <div className="flex-1 relative min-h-0">
-                {activeRespTab === 'raw' ? (
-                  <div className="absolute inset-0 overflow-hidden">
-                    <CodeMirror
-                      value={b64Decode(selectedDetail.respRaw)}
-                      theme={oneDark}
-                      readOnly={true}
-                      height="100%"
-                      extensions={wrapResp ? [EditorView.lineWrapping] : []}
-                      basicSetup={{ lineNumbers: true, foldGutter: false }}
+                  ) : null,
+                body:
+                  activeRespTab === 'raw' ? (
+                    <RawView value={b64Decode(selectedDetail.respRaw)} wrap={wrapResp} readOnly />
+                  ) : activeRespTab === 'echo' ? (
+                    <EchoRequestPane requestId={selectedDetail.id} />
+                  ) : !selectedDetail.respRaw ? null : activeRespTab === 'render' ? (
+                    <ResponseRender raw={b64Decode(selectedDetail.respRaw)} prettyJson={prettyJson} />
+                  ) : (
+                    <LensOutput
+                      scriptId={activeRespTab}
+                      part="response"
+                      raw={b64Decode(selectedDetail.respRaw)}
+                      meta={{
+                        host: selectedDetail.host,
+                        url: selectedDetail.url,
+                        status: selectedDetail.statusCode,
+                        contentType: selectedDetail.contentType,
+                      }}
                     />
-                  </div>
-                ) : activeRespTab === 'echo' ? (
-                  <EchoRequestPane requestId={selectedDetail.id} />
-                ) : !selectedDetail.respRaw ? null : activeRespTab === 'render' ? (
-                  <ResponseRender raw={b64Decode(selectedDetail.respRaw)} prettyJson={prettyJson} />
-                ) : (
-                  <LensOutput
-                    scriptId={activeRespTab}
-                    part="response"
-                    raw={b64Decode(selectedDetail.respRaw)}
-                    meta={{
-                      host: selectedDetail.host,
-                      url: selectedDetail.url,
-                      status: selectedDetail.statusCode,
-                      contentType: selectedDetail.contentType,
-                    }}
-                  />
-                )}
-              </div>
+                  ),
+              }}
+            />
+          ) : (
+            <div className="flex-1 flex items-center justify-center text-content-muted text-sm">
+              Select a request to view details
             </div>
-          </>
-        ) : (
-          <div className="flex-1 flex items-center justify-center text-content-muted text-sm">
-            Select a request to view details
-          </div>
-        )}
-      </div>
+          )
+        }
+      />
 
       {/* Row context menu — highlight colors */}
       {rowMenu && (
@@ -1172,6 +1242,10 @@ function HTTPHistory() {
                 }),
             },
             { label: 'Stage for Dead Drop', onClick: () => stageForDeadDrop(rowMenu.itemId) },
+            {
+              label: useCompareStore.getState().has(rowMenu.itemId) ? 'Unpin from compare' : 'Pin to compare',
+              onClick: () => pinForCompare(rowMenu.itemId, rowSummary),
+            },
             ...(rowSummary ? getHostMenuItems(rowSummary.host, { url: rowSummary.url }) : []),
             ...(rowSummary
               ? [
@@ -1179,6 +1253,36 @@ function HTTPHistory() {
                   { label: 'Copy as curl', onClick: () => copyCurlRow(rowSummary.id) },
                 ]
               : []),
+          ]}
+        />
+      )}
+
+      {/* Bulk context menu — actions over the whole multi-selection */}
+      {bulkMenu && (
+        <ContextMenu
+          x={bulkMenu.x}
+          y={bulkMenu.y}
+          onClose={() => setBulkMenu(null)}
+          items={[
+            {
+              label: `Highlight ${selectedIds.size} requests`,
+              children: HIGHLIGHT_COLORS.map((c) => ({
+                label: c.label,
+                onClick: () => bulkHighlight(c.key),
+              })),
+            },
+            ...([...selectedIds].some((id) => highlights[id])
+              ? [{ label: 'Clear highlight', onClick: bulkClearHighlight }]
+              : []),
+            { label: `Add ${selectedIds.size} to Chain`, onClick: bulkAddToChain },
+            { label: `Stage ${selectedIds.size} for Dead Drop`, onClick: () => void bulkStageDeadDrop() },
+            ...(teamMode
+              ? [{ label: `Flag ${selectedIds.size} to team`, icon: <Flag size={13} />, onClick: () => void bulkFlag() }]
+              : []),
+            ...(selectedIds.size === 2 ? [{ label: 'Compare selected', onClick: bulkCompare }] : []),
+            { label: `Copy ${selectedIds.size} URLs`, onClick: bulkCopyUrls },
+            { label: `Copy ${selectedIds.size} as curl`, onClick: () => void bulkCopyCurl() },
+            { label: 'Clear selection', onClick: clearSelection },
           ]}
         />
       )}
@@ -1217,14 +1321,9 @@ function HTTPHistory() {
       )}
       {/* The result of an automation run from a context menu. */}
       {menuRun && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={() => setMenuRun(null)}>
-          <div
-            className="bg-surface-card border border-border rounded shadow-lg w-[36rem] max-w-[90vw] flex flex-col"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <RunOutput run={menuRun} onClose={() => setMenuRun(null)} />
-          </div>
-        </div>
+        <ModalShell onClose={() => setMenuRun(null)} widthClass="max-w-[36rem]">
+          <RunOutput run={menuRun} onClose={() => setMenuRun(null)} />
+        </ModalShell>
       )}
       {confirmClearAll && (
         <ConfirmModal
@@ -1235,6 +1334,7 @@ function HTTPHistory() {
             setConfirmClearAll(false)
             await api.clearRequests()
             clear()
+            setSelectedIds(new Set())
           }}
           onClose={() => setConfirmClearAll(false)}
         />
