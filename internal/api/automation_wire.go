@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -107,7 +109,7 @@ func (s *APIServer) SetAutomation(store *automation.Store) {
 
 		Broadcast: s.hub.Broadcast(),
 	}, s.capAudit)
-	s.mcpListener = mcp.NewListener()
+	s.mcpListener = mcp.NewListener(s.cfg.BindAddr)
 
 	if s.cfg.AutomationPrivileged || s.scriptingEnabled() {
 		var ids []string
@@ -330,7 +332,7 @@ func (s *APIServer) startMCPListener(port int) error {
 		return fmt.Errorf("create an automation token before enabling the MCP listener: " +
 			"an MCP server with no tokens would accept any local process")
 	}
-	srv := mcp.NewServer(s.capRegistry, s.autoStore, s.buildInfo.Version)
+	srv := mcp.NewServer(s.capRegistry, s.autoStore, s.buildInfo.Version, s.cfg.BindAddr, s.cfg.AllowedHosts)
 	if err := s.mcpListener.Start(port, srv.Handler()); err != nil {
 		s.broadcastMCPState()
 		return err
@@ -375,9 +377,18 @@ func (s *APIServer) mcpState() mcpStateView {
 		Enabled:    persisted.Enabled,
 		Running:    running,
 		Port:       port,
-		Endpoint:   fmt.Sprintf("http://127.0.0.1:%d/mcp", port),
+		Endpoint:   fmt.Sprintf("http://%s/mcp", net.JoinHostPort(s.mcpEndpointHost(), strconv.Itoa(port))),
 		Error:      lastErr,
 		TokenCount: s.autoStore.Count(),
+	}
+}
+
+func (s *APIServer) mcpEndpointHost() string {
+	switch strings.Trim(s.cfg.BindAddr, "[]") {
+	case "", "0.0.0.0", "::":
+		return "127.0.0.1"
+	default:
+		return strings.Trim(s.cfg.BindAddr, "[]")
 	}
 }
 

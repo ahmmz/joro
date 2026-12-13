@@ -5,10 +5,6 @@ set -e
 BIND_ADDR=${JORO_BIND:-"0.0.0.0"}
 FLAGS="--bind=${BIND_ADDR}"
 
-if [ -n "$JORO_UI_BIND" ]; then
-    FLAGS="$FLAGS --ui-bind=$JORO_UI_BIND"
-fi
-
 if [ -n "$JORO_ALLOWED_HOSTS" ]; then
     FLAGS="$FLAGS --allowed-host=$JORO_ALLOWED_HOSTS"
 fi

@@ -3,9 +3,9 @@ package mcp
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -33,15 +33,23 @@ var (
 //     fast stop-then-start races "address already in use" and Running reports
 //     stale state for a few milliseconds.
 type Listener struct {
-	mu      sync.Mutex
-	srv     *http.Server
-	ln      net.Listener
-	done    chan struct{}
-	port    int
-	lastErr string
+	mu       sync.Mutex
+	bindAddr string
+	srv      *http.Server
+	ln       net.Listener
+	done     chan struct{}
+	port     int
+	lastErr  string
 }
 
-func NewListener() *Listener { return &Listener{} }
+// NewListener creates an MCP Listener that binds to bindAddr (defaulting to
+// 127.0.0.1 when empty).
+func NewListener(bindAddr string) *Listener {
+	if bindAddr == "" {
+		bindAddr = "127.0.0.1"
+	}
+	return &Listener{bindAddr: bindAddr}
+}
 
 // Start binds the port and begins serving. It is an error to start a running
 // listener; change the port by stopping first.
@@ -52,11 +60,20 @@ func (l *Listener) Start(port int, h http.Handler) error {
 		return ErrAlreadyRunning
 	}
 
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	bindAddr := l.bindAddr
+	if bindAddr == "" {
+		bindAddr = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(bindAddr, strconv.Itoa(port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		l.lastErr = err.Error()
 		return err
+	}
+
+	actualPort := port
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		actualPort = tcpAddr.Port
 	}
 
 	srv := &http.Server{
@@ -71,7 +88,7 @@ func (l *Listener) Start(port int, h http.Handler) error {
 	}
 	done := make(chan struct{})
 
-	l.srv, l.ln, l.done, l.port, l.lastErr = srv, ln, done, port, ""
+	l.srv, l.ln, l.done, l.port, l.lastErr = srv, ln, done, actualPort, ""
 
 	go func() {
 		err := srv.Serve(ln)

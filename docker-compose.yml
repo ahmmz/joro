@@ -44,8 +44,7 @@ services:
     environment:
       <<: *joro-env
       JORO_PROXY_PORT: ${JORO_PROXY_PORT:-8080}
-      JORO_UI_BIND: ${JORO_UI_BIND:-0.0.0.0}
-      JORO_ALLOWED_HOSTS: ${JORO_ALLOWED_HOSTS:-${JORO_DOMAIN:-joro.local}}
+      JORO_ALLOWED_HOSTS: ${JORO_ALLOWED_HOSTS:-joro,${JORO_DOMAIN:-joro.local}}
     volumes:
       - ./data:/data
     restart: unless-stopped

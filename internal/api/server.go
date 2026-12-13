@@ -5,13 +5,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -515,9 +516,9 @@ func (s *APIServer) Start(ctx context.Context) error {
 		}
 	}
 
-	// In proxy mode the UI/API binds to loopback by default: --bind governs the
-	// proxy port, while --ui-bind optionally exposes the UI/API (e.g. 0.0.0.0
-	// inside a container behind a reverse proxy with --allowed-host).
+	// Both listener and proxy modes honor --bind (falling back to 127.0.0.1).
+	// Proxy mode stays protected by originGuard, which requires loopback, the
+	// bind address, or an explicit --allowed-host plus same-origin CSRF checks.
 	uiBind := s.resolveUIBind()
 
 	var handler http.Handler = mux
@@ -534,7 +535,7 @@ func (s *APIServer) Start(ctx context.Context) error {
 	handler = securityHeaders(s.cfg.Dev, handler)
 
 	s.srv = &http.Server{
-		Addr:              fmt.Sprintf("%s:%d", uiBind, s.cfg.UIPort),
+		Addr:              net.JoinHostPort(uiBind, strconv.Itoa(s.cfg.UIPort)),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -563,14 +564,11 @@ func (s *APIServer) mountEmbedded(mux *http.ServeMux) {
 }
 
 // resolveUIBind returns the bind address for the UI/API HTTP listener.
-// Listener mode follows BindAddr; proxy mode defaults to loopback (127.0.0.1)
-// unless UIBindAddr is explicitly set via --ui-bind.
+// Both proxy and listener modes honor BindAddr (--bind), falling back to
+// loopback (127.0.0.1) if empty.
 func (s *APIServer) resolveUIBind() string {
-	if s.listenerMode {
+	if s.cfg.BindAddr != "" {
 		return s.cfg.BindAddr
-	}
-	if s.cfg.UIBindAddr != "" {
-		return s.cfg.UIBindAddr
 	}
 	return "127.0.0.1"
 }

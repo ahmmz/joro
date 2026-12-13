@@ -25,11 +25,19 @@ type Server struct {
 	reg    *capability.Registry
 	tokens *automation.Store
 	// version is Joro's build version, reported in serverInfo.
-	version string
+	version      string
+	bindAddr     string
+	allowedHosts []string
 }
 
-func NewServer(reg *capability.Registry, tokens *automation.Store, version string) *Server {
-	return &Server{reg: reg, tokens: tokens, version: version}
+func NewServer(reg *capability.Registry, tokens *automation.Store, version, bindAddr string, allowedHosts []string) *Server {
+	return &Server{
+		reg:          reg,
+		tokens:       tokens,
+		version:      version,
+		bindAddr:     bindAddr,
+		allowedHosts: allowedHosts,
+	}
 }
 
 // Handler returns the fully wrapped handler: rebinding guard, then bearer auth,
@@ -42,7 +50,7 @@ func NewServer(reg *capability.Registry, tokens *automation.Store, version strin
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", automation.AuthMiddleware(s.tokens, http.HandlerFunc(s.serveRPC)))
-	return loopbackGuard(mux)
+	return hostGuard(s.bindAddr, s.allowedHosts, mux)
 }
 
 func (s *Server) serveRPC(w http.ResponseWriter, r *http.Request) {

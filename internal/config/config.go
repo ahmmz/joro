@@ -8,7 +8,6 @@ import (
 // Config holds application-wide configuration.
 type Config struct {
 	BindAddr            string
-	UIBindAddr          string
 	ProxyPort           int
 	UIPort              int
 	DataDir             string

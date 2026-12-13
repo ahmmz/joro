@@ -57,9 +57,8 @@ func main() {
 	flag.StringVar(&cfg.TLSKeyFile, "tls-key", cfg.TLSKeyFile, "Path to PEM-encoded TLS private key for the HTTPS/SMTPS/FTPS/LDAPS callback listeners (listener mode). Must be set together with --tls-cert.")
 	flag.StringVar(&cfg.CallbackDomain, "domain", cfg.CallbackDomain, "Callback domain (listener mode)")
 	flag.StringVar(&cfg.CallbackResponseIP, "response-ip", cfg.CallbackResponseIP, "IP address returned in DNS A responses (listener mode)")
-	flag.StringVar(&cfg.BindAddr, "bind", cfg.BindAddr, "Address to bind servers to (in proxy mode this governs the proxy port only; use --ui-bind for the UI/API)")
-	flag.StringVar(&cfg.UIBindAddr, "ui-bind", cfg.UIBindAddr, "Address to bind the proxy-mode UI/API server to (default: 127.0.0.1; pair non-loopback binds with --allowed-host behind a reverse proxy)")
-	flag.StringSliceVar(&cfg.AllowedHosts, "allowed-host", cfg.AllowedHosts, "Additional Host header value(s) accepted by the proxy-mode UI/API origin guard, beyond loopback (e.g. a Traefik host or SSH tunnel entry address). Comma-separated or repeatable. Same-origin CSRF checks still apply.")
+	flag.StringVar(&cfg.BindAddr, "bind", cfg.BindAddr, "Address to bind servers to (proxy, UI/API, and MCP listener in proxy mode; callbacks and API in listener mode)")
+	flag.StringSliceVar(&cfg.AllowedHosts, "allowed-host", cfg.AllowedHosts, "Additional Host header value(s) accepted by the proxy-mode UI/API origin guard and MCP listener Host guard, beyond loopback (e.g. a Traefik host, container service name, or SSH tunnel entry address). Comma-separated or repeatable. Same-origin CSRF checks on UI/API and browser-header rejection on MCP still apply.")
 	flag.BoolVar(&cfg.TeamServer, "teamserver", false, "Enable team server mode (requires --listener)")
 	flag.BoolVar(&cfg.DisableUpdateChecks, "disable-update-checks", false, "Disable automatic update checks at startup and in the background (can also be toggled in Settings)")
 	flag.BoolVar(&cfg.NoAutomation, "no-automation", false, "Disable the automation API and MCP listener entirely (no routes, no token file, no second port)")
@@ -97,14 +96,9 @@ func main() {
 	if cfg.BindAddr != "127.0.0.1" && cfg.BindAddr != "localhost" && cfg.BindAddr != "::1" && !isDockerEnv() {
 		what := "servers"
 		if !cfg.Listener {
-			// Proxy mode forces the UI/API to loopback; only the proxy port honors --bind.
-			what = "the proxy port"
+			what = "the proxy, UI/API, and MCP listener"
 		}
 		fmt.Fprintf(os.Stderr, "WARNING: Binding to %s — %s will be accessible from the network.\n", cfg.BindAddr, what)
-	}
-
-	if !cfg.Listener && cfg.UIBindAddr != "" && cfg.UIBindAddr != "127.0.0.1" && cfg.UIBindAddr != "localhost" && cfg.UIBindAddr != "::1" && !isDockerEnv() {
-		fmt.Fprintf(os.Stderr, "WARNING: Binding UI/API to %s — the UI/API will be accessible from the network.\n", cfg.UIBindAddr)
 	}
 
 	if *showVersion {
@@ -475,10 +469,9 @@ func runProxyMode(ctx context.Context, cfg config.Config) {
 	}()
 
 	// Start API + UI server (blocks).
-	// The proxy-mode UI/API binds to loopback by default unless --ui-bind is set.
-	uiBind := "127.0.0.1"
-	if cfg.UIBindAddr != "" {
-		uiBind = cfg.UIBindAddr
+	uiBind := cfg.BindAddr
+	if uiBind == "" {
+		uiBind = "127.0.0.1"
 	}
 	fmt.Printf("UI available at http://%s:%d\n", uiBind, cfg.UIPort)
 	fmt.Printf("CA cert: %s/ca.crt  (import into browser/OS trust store)\n", cfg.DataDir)
