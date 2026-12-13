@@ -515,12 +515,10 @@ func (s *APIServer) Start(ctx context.Context) error {
 		}
 	}
 
-	// In proxy mode the UI/API binds to loopback only: --bind governs the proxy
-	// port, and remote collaboration is listener/teamserver mode (bearer-token auth).
-	uiBind := s.cfg.BindAddr
-	if !s.listenerMode {
-		uiBind = "127.0.0.1"
-	}
+	// In proxy mode the UI/API binds to loopback by default: --bind governs the
+	// proxy port, while --ui-bind optionally exposes the UI/API (e.g. 0.0.0.0
+	// inside a container behind a reverse proxy with --allowed-host).
+	uiBind := s.resolveUIBind()
 
 	var handler http.Handler = mux
 	if s.listenerMode {
@@ -562,6 +560,19 @@ func (s *APIServer) mountEmbedded(mux *http.ServeMux) {
 		return
 	}
 	mux.Handle("/", http.FileServer(http.FS(&spaFS{fs: sub})))
+}
+
+// resolveUIBind returns the bind address for the UI/API HTTP listener.
+// Listener mode follows BindAddr; proxy mode defaults to loopback (127.0.0.1)
+// unless UIBindAddr is explicitly set via --ui-bind.
+func (s *APIServer) resolveUIBind() string {
+	if s.listenerMode {
+		return s.cfg.BindAddr
+	}
+	if s.cfg.UIBindAddr != "" {
+		return s.cfg.UIBindAddr
+	}
+	return "127.0.0.1"
 }
 
 // mountDevProxy reverse-proxies non-API requests to the Vite dev server.

@@ -57,8 +57,9 @@ func main() {
 	flag.StringVar(&cfg.TLSKeyFile, "tls-key", cfg.TLSKeyFile, "Path to PEM-encoded TLS private key for the HTTPS/SMTPS/FTPS/LDAPS callback listeners (listener mode). Must be set together with --tls-cert.")
 	flag.StringVar(&cfg.CallbackDomain, "domain", cfg.CallbackDomain, "Callback domain (listener mode)")
 	flag.StringVar(&cfg.CallbackResponseIP, "response-ip", cfg.CallbackResponseIP, "IP address returned in DNS A responses (listener mode)")
-	flag.StringVar(&cfg.BindAddr, "bind", cfg.BindAddr, "Address to bind servers to (in proxy mode this governs the proxy port only; the UI/API is always loopback-only)")
-	flag.StringSliceVar(&cfg.AllowedHosts, "allowed-host", cfg.AllowedHosts, "Additional Host header value(s) accepted by the proxy-mode UI/API origin guard, beyond loopback (e.g. an SSH tunnel entry address). Comma-separated or repeatable. Same-origin CSRF checks still apply.")
+	flag.StringVar(&cfg.BindAddr, "bind", cfg.BindAddr, "Address to bind servers to (in proxy mode this governs the proxy port only; use --ui-bind for the UI/API)")
+	flag.StringVar(&cfg.UIBindAddr, "ui-bind", cfg.UIBindAddr, "Address to bind the proxy-mode UI/API server to (default: 127.0.0.1; pair non-loopback binds with --allowed-host behind a reverse proxy)")
+	flag.StringSliceVar(&cfg.AllowedHosts, "allowed-host", cfg.AllowedHosts, "Additional Host header value(s) accepted by the proxy-mode UI/API origin guard, beyond loopback (e.g. a Traefik host or SSH tunnel entry address). Comma-separated or repeatable. Same-origin CSRF checks still apply.")
 	flag.BoolVar(&cfg.TeamServer, "teamserver", false, "Enable team server mode (requires --listener)")
 	flag.BoolVar(&cfg.DisableUpdateChecks, "disable-update-checks", false, "Disable automatic update checks at startup and in the background (can also be toggled in Settings)")
 	flag.BoolVar(&cfg.NoAutomation, "no-automation", false, "Disable the automation API and MCP listener entirely (no routes, no token file, no second port)")
@@ -100,6 +101,10 @@ func main() {
 			what = "the proxy port"
 		}
 		fmt.Fprintf(os.Stderr, "WARNING: Binding to %s — %s will be accessible from the network.\n", cfg.BindAddr, what)
+	}
+
+	if !cfg.Listener && cfg.UIBindAddr != "" && cfg.UIBindAddr != "127.0.0.1" && cfg.UIBindAddr != "localhost" && cfg.UIBindAddr != "::1" && !isDockerEnv() {
+		fmt.Fprintf(os.Stderr, "WARNING: Binding UI/API to %s — the UI/API will be accessible from the network.\n", cfg.UIBindAddr)
 	}
 
 	if *showVersion {
@@ -470,8 +475,12 @@ func runProxyMode(ctx context.Context, cfg config.Config) {
 	}()
 
 	// Start API + UI server (blocks).
-	// The proxy-mode UI/API always binds to loopback regardless of --bind.
-	fmt.Printf("UI available at http://127.0.0.1:%d\n", cfg.UIPort)
+	// The proxy-mode UI/API binds to loopback by default unless --ui-bind is set.
+	uiBind := "127.0.0.1"
+	if cfg.UIBindAddr != "" {
+		uiBind = cfg.UIBindAddr
+	}
+	fmt.Printf("UI available at http://%s:%d\n", uiBind, cfg.UIPort)
 	fmt.Printf("CA cert: %s/ca.crt  (import into browser/OS trust store)\n", cfg.DataDir)
 	if err := apiSrv.Start(ctx); err != nil {
 		log.Fatalf("API server: %v", err)
